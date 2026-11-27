@@ -26,7 +26,7 @@ from make_region_selections import region_selection_functions
 import copy
 import multiprocessing as mp
 
-from load_DESI_catalogues import read_table, load_photo_data, read_table_fnl, join_real_imaging_weight, read_c3_spec_catalog, import_desi_y3_x_cmb
+from load_DESI_catalogues import read_table, load_photo_data, read_table_fnl, read_table_percap, join_real_imaging_weight, read_c3_spec_catalog, import_desi_y3_x_cmb
 
 # Default location of PNG_DR2's real-data ELG linear imaging weight (see
 # get_weights' 'weight_imlin_real_fkp' option and load_survey_data below).
@@ -97,7 +97,17 @@ def load_survey_data(galaxy_type,config,zmin=None,zmax=None,debug=False):
     use_real_imaging_weights = config.getboolean('general', f'use_real_imaging_weights_{galaxy_type}', fallback=False)
     if use_real_imaging_weights:
         load_columns = list(set(load_columns + ["WEIGHT_SYS"]))
-    if config.get('general', 'catalog_source', fallback='lss') == 'desi_y3_x_cmb':
+    catalog_source = config.get('general', 'catalog_source', fallback='lss')
+    if catalog_source == 'percap':
+        cap_files = {cap: config['general'][f'catalog_{cap}_{galaxy_type}']
+                     for cap in ('NGC', 'SGC')}
+        gal_tab = read_table_percap(
+            cap_files, config['general'][f'full_catalog_{galaxy_type}'], load_columns,
+            tabulatedbool=tabulatedbool, bright=galaxy_type.startswith('BGS'),
+            reference_path=config.get('general', f'reference_catalog_{galaxy_type}', fallback=None),
+            strict=config.getboolean('general', 'strict_selection', fallback=False),
+            label=galaxy_type)
+    elif catalog_source == 'desi_y3_x_cmb':
         # c3 CMB samples: the exact per-cap files DESI_Y3_x_CMB reads
         gal_tab = read_c3_spec_catalog(galaxy_type, config, load_columns, tabulatedbool=tabulatedbool)
     elif "DA2" in config['general']['full_lss_path']:
@@ -133,6 +143,15 @@ def load_survey_data(galaxy_type,config,zmin=None,zmax=None,debug=False):
         raise ValueError(f"Secondary properties remove {np.sum(~secondery_mask)} galaxies! This should not happen.")
 
     print(f"Loaded {len(gal_tab)} {galaxy_type} galaxies, {len(gal_tab)-np.sum(selection_mask & magnitude_mask)} did not pass the photometric cuts")
+    if config.getboolean('general', 'strict_selection', fallback=False):
+        baseline = selection_mask & magnitude_mask & secondery_mask
+        if len(gal_tab) == 0 or not np.all(baseline):
+            raise ValueError(f'Baseline selection mismatch: {np.sum(~baseline)} rejected; '
+                             f'TARGETID examples: {list(gal_tab["TARGETID"][~baseline][:10])}')
+        zero = apply_all_cuts(apply_lensing(gal_tab, 0., galaxy_type, config),
+                              galaxy_type, config, zmin=zmin, zmax=zmax)
+        if not np.all(zero):
+            raise ValueError('Zero-lensing selection does not reproduce the reference sample')
     return gal_tab[selection_mask & magnitude_mask]
 
 
@@ -391,9 +410,9 @@ def apply_lensing(data,  kappa,  galaxy_type, config, verbose=False ):
                 dat2 = np.load('galaxy_fiber_info_files/exp_fiber_factor.npz')
                 spl2 = NearestNDInterpolator((dat2['shape_r'],dat2['q']),dat2['f_factor'])
 
-                fiber_correction[cat_sel & (data_mag['SERSIC'] >= 2.5)] = spl((data_mag[cat_sel & (data_mag['SERSIC'] >= 2.5)]['SHAPE_R'], data_mag['AXIS_RATIO'][cat_sel & (data_mag['SERSIC'] >= 2.5)]))
+                fiber_correction[cat_sel & (data_mag['SERSIC'] >= 2.5)] = spl1((data_mag[cat_sel & (data_mag['SERSIC'] >= 2.5)]['SHAPE_R'], data_mag['AXIS_RATIO'][cat_sel & (data_mag['SERSIC'] >= 2.5)]))
                 #else:
-                fiber_correction[cat_sel & (data_mag['SERSIC'] < 2.5)] = spl((data_mag[cat_sel & (data_mag['SERSIC'] < 2.5)]['SHAPE_R'], data_mag['AXIS_RATIO'][cat_sel & (data_mag['SERSIC'] < 2.5)])	)
+                fiber_correction[cat_sel & (data_mag['SERSIC'] < 2.5)] = spl2((data_mag[cat_sel & (data_mag['SERSIC'] < 2.5)]['SHAPE_R'], data_mag['AXIS_RATIO'][cat_sel & (data_mag['SERSIC'] < 2.5)])	)
             elif morphtype == 'PSF':
                 fiber_correction[cat_sel] = 1
 
@@ -429,7 +448,9 @@ def apply_lensing(data,  kappa,  galaxy_type, config, verbose=False ):
 
 def apply_lensing_secondary_properties(data, fibermag_unmagnified, galaxy_type, config, verbose=False ):
     try:
-        fit_param_dict = load_dict_from_hdf5(os.path.dirname(os.path.abspath(__file__))+os.sep+"results"+os.sep+config["general"]["version"]+os.sep+"fit_results"+os.sep+"secondary_quantity_fits.h5")
+        default_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results',
+                                    config['general']['version'], 'fit_results', 'secondary_quantity_fits.h5')
+        fit_param_dict = load_dict_from_hdf5(config.get('general', 'secondary_fit_file', fallback=default_path))
     except Exception as e:
         print("Error: {}".format(e))
         print("Error: Could not load the fit parameters for the secondary properties. Please run the secondary_cuts.py script first.")
@@ -471,12 +492,13 @@ def get_weights(weights_str, data, galaxy_type):
         weights = data['Z_WEIGHT'] * data['KERNEL_WEIGHT_KAPPA'] * data['WEIGHT_IMLIN']
     elif weights_str == 'weight':
         if 'WEIGHT' not in data.colnames:
-            import warnings
-            warnings.warn("No WEIGHT column found in data. Returning weights of 1.")
-            return np.ones(len(data))
+            raise ValueError('Requested WEIGHT column is missing')
         weights = data['WEIGHT']
     else:
         raise ValueError(f"weights_str {weights_str} not recognized")
+    weights = np.asarray(weights, dtype=float)
+    if not np.isfinite(weights).all() or np.any(weights < 0) or weights.sum() <= 0:
+        raise ValueError('Weights must be finite, nonnegative and have positive total')
     return weights
 
 
@@ -581,11 +603,17 @@ def get_alpha(Boolean_change_left, Boolean_change_right, kappa, weights=None):
     
     #note the minus sign
     alpha = (N_change_left - N_change_right )/N * 1. /(2.*kappa)
-    #shot noise (incorrect)
-    alpha_error = np.sqrt(np.abs(N_change_left)+np.abs(N_change_right))/N * 1./(2.*kappa) #shot noise error
+    # Conditional boundary-count noise, matching get_dN's weighted convention.
+    if weights is None:
+        variance = np.abs(N_change_left) + np.abs(N_change_right)
+        sumw2 = N
+    else:
+        variance = np.sum(weights[~Boolean_change_left]**2) + np.sum(weights[~Boolean_change_right]**2)
+        sumw2 = np.sum(weights**2)
+    alpha_error = np.sqrt(variance)/N/(2.*kappa)
     
     #this neglects contribution from N0 ! only very minor difference
-    error_from_N0 = alpha/np.sqrt(N)
+    error_from_N0 = alpha*np.sqrt(sumw2)/N
     alpha_error_full = np.sqrt(alpha_error**2 + error_from_N0**2)
     print("base error: {}".format(alpha_error))
     print("N0 error: {}".format(error_from_N0))
@@ -863,16 +891,24 @@ def calculate_alpha_DESI(data, kappas, galaxy_type, config, lensing_func=apply_l
     #of the pipeline (see CLAUDE.md "Computationally heavy parts").
     zbin_label = f"z=[{zmin},{zmax})" if zmin is not None else ""
     tasks = [(kappa, sign) for kappa in kappas for sign in (1., -1.)]
-    n_workers = min(len(tasks), mp.cpu_count())
+    n_workers = config.getint('general', 'n_workers', fallback=1)
+    if n_workers < 1:
+        raise ValueError('n_workers must be a positive integer; use 1 for serial execution')
+    n_workers = min(len(tasks), n_workers)
 
     global _kappa_worker_state
     _kappa_worker_state = (data, galaxy_type, config, lensing_func, zmin, zmax)
-    ctx = mp.get_context("fork")
-    with ctx.Pool(n_workers) as pool:
-        results = list(tqdm(
-            pool.imap(_kappa_worker, tasks, chunksize=1),
-            total=len(tasks), desc=f"{galaxy_type} {zbin_label} kappa sweep", leave=False))
-    _kappa_worker_state = None
+    try:
+        if n_workers == 1:
+            results = [_kappa_worker(task) for task in tqdm(tasks, desc='Serial kappa sweep')]
+        else:
+            ctx = mp.get_context("fork")
+            with ctx.Pool(n_workers) as pool:
+                results = list(tqdm(
+                    pool.imap(_kappa_worker, tasks, chunksize=1),
+                    total=len(tasks), desc=f"{galaxy_type} {zbin_label} kappa sweep", leave=False))
+    finally:
+        _kappa_worker_state = None
 
     lst_left = results[0::2]
     lst_right = results[1::2]
@@ -906,7 +942,7 @@ def stepwise_alpha_result(lst_left, lst_right, kappas, weights):
     #print("Not including R in the alpha simple estimate")
     result["alpha_simple"] = (dNs[1:] / (N0 * 2* kappas[1:])) #+R_over2N0
     result["alpha_simple_error"] = dNs_error[1:] / (N0 * 2* kappas[1:])
-    result["alpha_simple_error_full"] = np.sqrt((dNs_error[1:]**2 / (N0 * 2* kappas[1:])**2) + (result["alpha_simple"]**2/N0))
+    result["alpha_simple_error_full"] = np.sqrt((dNs_error[1:]**2 / (N0 * 2* kappas[1:])**2) + (result["alpha_simple"]**2*np.sum(weights**2)/N0**2))
 
 
     #linear fit

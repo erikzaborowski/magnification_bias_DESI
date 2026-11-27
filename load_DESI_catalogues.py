@@ -270,7 +270,7 @@ def read_table_fnl(fpath_lss, version, galaxy_type, zcmb_tag, columns, memmap=Tr
 
 
 def read_table_percap(cap_files, full_hpmapcut_fname, columns, memmap=True, tabulatedbool=False, bright=False,
-                      add_galactic_cap=False, label=""):
+                      add_galactic_cap=False, label="", reference_path=None, strict=False):
     """Load per-cap clustering catalogues ({cap: path}, vstacked) and join in
     the columns they lack from `full_hpmapcut_fname` by TARGETID.
 
@@ -281,6 +281,13 @@ def read_table_percap(cap_files, full_hpmapcut_fname, columns, memmap=True, tabu
     in a GALACTIC_CAP column, needed by the NGC/SGC region selectors.
     """
     columns = list(dict.fromkeys(columns))  # drop duplicates (e.g. TARGETID requested twice), keep order
+    reference = None
+    if reference_path is not None:
+        reference = Table(fitsio.read(reference_path, columns=['TARGETID', 'RA', 'DEC', 'Z', 'WEIGHT']))
+        if (len(reference) == 0 or reference['TARGETID'].dtype.kind not in 'iu'
+                or len(np.unique(reference['TARGETID'])) != len(reference)):
+            raise ValueError('Prepared reference must contain nonempty, unique integer TARGETIDs')
+        columns = list(dict.fromkeys(columns + ['TARGETID', 'RA', 'DEC', 'Z', 'WEIGHT']))
     tables = []
     for cap, fname in cap_files.items():
         with fits.open(fname, memmap=memmap) as hdul:
@@ -289,16 +296,33 @@ def read_table_percap(cap_files, full_hpmapcut_fname, columns, memmap=True, tabu
             if "TARGETID" not in available_columns:
                 available_columns = ["TARGETID"] + available_columns
             cap_tab = hdul_to_table(hdul, columns=available_columns)
+        if reference is not None:
+            cap_tab = cap_tab[np.isin(cap_tab['TARGETID'], reference['TARGETID'])]
         if add_galactic_cap:
             cap_tab["GALACTIC_CAP"] = np.full(len(cap_tab), cap)
         tables.append(cap_tab)
     gal_tab = vstack(tables)
     print(f"Loaded {len(gal_tab)} galaxies from {label} {'+'.join(cap_files)} per-cap files")
+    if strict and (len(gal_tab) == 0 or len(np.unique(gal_tab['TARGETID'])) != len(gal_tab)):
+        raise ValueError('Clustering sample is empty or has duplicate TARGETIDs')
+    if reference is not None:
+        reference.sort('TARGETID')
+        gal_tab.sort('TARGETID')
+        if not np.array_equal(gal_tab['TARGETID'], reference['TARGETID']):
+            raise ValueError('Clustering catalogue does not reproduce all prepared TARGETIDs')
+        for name, tolerance in [('RA', 1e-8), ('DEC', 1e-8), ('Z', 1e-8), ('WEIGHT', 1e-12)]:
+            if not np.allclose(gal_tab[name], reference[name], rtol=0, atol=tolerance):
+                raise ValueError(f'Prepared reference differs from clustering catalogue in {name}')
+        print(f'Validated {len(reference)} prepared reference IDs, coordinates, redshifts and WEIGHT')
 
     missing_columns = [c for c in columns if c not in gal_tab.colnames]
     if len(missing_columns) > 0:
         print(f"Columns {missing_columns} not available in {label} per-cap files, joining from {full_hpmapcut_fname}")
         tab_full_HPmapcut = read_table(full_hpmapcut_fname, columns=["TARGETID"] + missing_columns, memmap=memmap)
+        if strict:
+            tab_full_HPmapcut = tab_full_HPmapcut[np.isin(tab_full_HPmapcut['TARGETID'], gal_tab['TARGETID'])]
+            if len(np.unique(tab_full_HPmapcut['TARGETID'])) != len(tab_full_HPmapcut):
+                raise ValueError('Duplicate TARGETIDs in full-catalogue join for selected references')
         if len(np.unique(tab_full_HPmapcut["TARGETID"])) != len(tab_full_HPmapcut["TARGETID"]):
             print("WARNING: TARGETID not unique in full_HPmapcut file: {} vs {}".format(
                 len(np.unique(tab_full_HPmapcut["TARGETID"])), len(tab_full_HPmapcut["TARGETID"])))
@@ -307,6 +331,8 @@ def read_table_percap(cap_files, full_hpmapcut_fname, columns, memmap=True, tabu
         gal_tab = join(gal_tab, tab_full_HPmapcut, keys="TARGETID", join_type="inner")
         len_after = len(gal_tab)
         if not len_before == len_after:
+            if strict:
+                raise ValueError(f'Full-catalogue join changed reference count: {len_before} -> {len_after}')
             print(f"Length mismatch: {len_before} vs {len_after}, full_HPmapcut file {len(tab_full_HPmapcut)}")
             print(f"Number of missing TARGETIDs: {len_before - len_after}")
 
@@ -324,8 +350,15 @@ def read_table_percap(cap_files, full_hpmapcut_fname, columns, memmap=True, tabu
         unique_pix = np.unique(pix)
         for ppix in tqdm(unique_pix, desc="Matching DR9 targets by healpix"):
             sel = np.where(pix == ppix)
-            targ = fits.open(f'/global/cfs/cdirs/desi/target/catalogs/dr9/1.1.1/targets/main/resolve/{program}/targets-{program}-hp-%i.fits' % ppix)[1].data
+            fname = f'/global/cfs/cdirs/desi/target/catalogs/dr9/1.1.1/targets/main/resolve/{program}/targets-{program}-hp-%i.fits' % ppix
+            targ = Table(fitsio.read(fname, columns=['TARGETID', 'SHAPE_E1', 'SHAPE_E2', 'SERSIC', 'GAIA_PHOT_G_MEAN_MAG']))
+            if strict:
+                targ = targ[np.isin(targ['TARGETID'], gal_tab['TARGETID'][sel])]
+                if len(np.unique(targ['TARGETID'])) != len(targ):
+                    raise ValueError('Duplicate TARGETIDs in morphology join')
             joined_cat = join(gal_tab[sel], targ, keys='TARGETID')
+            if strict and not np.array_equal(joined_cat['TARGETID'], gal_tab['TARGETID'][sel]):
+                raise ValueError('Morphology join changed reference membership or ordering')
             ellipticity = (joined_cat['SHAPE_E1']**2 + joined_cat['SHAPE_E2']**2)**0.5
             axis_ratio[sel] = (1 + ellipticity) / (1 - ellipticity)
             sersic[sel] = joined_cat['SERSIC']

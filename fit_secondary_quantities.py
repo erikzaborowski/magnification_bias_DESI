@@ -41,7 +41,10 @@ def fit_secondary_quantities(config):
     # some imports and definitions for the consistency plots
     import matplotlib.pyplot as plt
 
-    plots_path = os.path.dirname(os.path.abspath(__file__))+os.sep+"results"+os.sep+config["general"]["version"]+os.sep+"validation_plots"+os.sep
+    default_fit = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results',
+                              config['general']['version'], 'fit_results', 'secondary_quantity_fits.h5')
+    fit_results_path = config.get('general', 'secondary_fit_file', fallback=default_fit)
+    plots_path = os.path.join(os.path.dirname(fit_results_path), 'validation_plots') + os.sep
 
 
     galaxy_types = config['general']['galaxy_types'].strip().split(',')
@@ -56,6 +59,11 @@ def fit_secondary_quantities(config):
             required_columns += ["Z_not4clus"]
         elif galaxy_type[:3] == "BGS":
             required_columns += ["Z_not4clus","ABSMAG01_SDSS_R"]
+
+        # Explicit narrow column list avoids unnecessary weight/map joins for
+        # the DR1 LRG calibration. The default workflow remains available.
+        if config.has_option('secondary_properties', f'fit_columns_{galaxy_type}'):
+            required_columns = [c.strip() for c in config['secondary_properties'][f'fit_columns_{galaxy_type}'].split(',')]
 
         # load the LSS catalogue with all the columns we need
         lss_tab = read_table(fpath_lss+os.sep+version+os.sep+f"{galaxy_type}_full_HPmapcut.dat.fits",columns=required_columns)
@@ -111,9 +119,8 @@ def fit_secondary_quantities(config):
             plt.close()
 
             secondary_quantity_dict[f"{galaxy_type}_{fit_xval}_{fit_yval}"] = list(params)
-    fit_results_dir = os.path.dirname(os.path.abspath(__file__))+os.sep+"results"+os.sep+config["general"]["version"]+os.sep+"fit_results"+os.sep
+    fit_results_dir = os.path.dirname(os.path.abspath(fit_results_path))
     os.makedirs(fit_results_dir,exist_ok=True)
-    fit_results_path = fit_results_dir+"secondary_quantity_fits.h5"
 
     # Merge with any existing fits (e.g. from a previous run with a different
     # galaxy_type) instead of overwriting them -- configs now cover one

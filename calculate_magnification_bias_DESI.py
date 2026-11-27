@@ -55,6 +55,9 @@ for galaxy_type in galaxy_types:
 
     # Data loading is expensive, load it once only!
     full_galcat = magnification_bias_DESI.load_survey_data(galaxy_type, config)
+    if config.getboolean('general', 'strict_selection', fallback=False):
+        if not np.all((full_galcat['Z'] >= z_bins[0]) & (full_galcat['Z'] < z_bins[-1])):
+            raise ValueError('Prepared reference contains rows outside the configured redshift range')
     # Loop over z-bins
     for i in range(len(z_bins)-1):
         print(f'\n--- Processing z-bin {z_bins[i]} to {z_bins[i+1]} ---')
@@ -67,6 +70,8 @@ for galaxy_type in galaxy_types:
             galcat_region = magnification_bias_DESI.apply_region_selection(galcat, region)
             
             if len(galcat_region) == 0:
+                if config.getboolean('general', 'strict_selection', fallback=False):
+                    raise ValueError(f'Empty requested bin/region: {galaxy_type} {z_bins[i:i+2]} {region}')
                 print(f"  Warning: No galaxies in region '{region}' for {galaxy_type} z=[{z_bins[i]}, {z_bins[i+1]})")
                 continue
             

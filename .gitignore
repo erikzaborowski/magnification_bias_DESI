@@ -170,3 +170,9 @@ notebooks/alpha_summary.csv
 
 # Cluster-local data (Narval), symlinked from PNG_DR2/nersc_data/ or transferred directly
 nersc_data/
+
+# EZ - pilot test for photo ELGs
+README-pilot.md
+configs/dr1_lrg_pilot.ini
+run_dr1_lrg_pilot.sh
+test_dr1_pilot.py
